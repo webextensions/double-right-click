@@ -2,17 +2,18 @@
 """Check the extension in a real Firefox window with real mouse and keyboard input.
 
 Playwright cannot load extensions into Firefox, and synthetic page events never open Firefox's native context menu, which
-is what breaks double right click on Linux. This script instead:
+is what breaks double right click on Linux and macOS. This script instead:
 
 - launches Firefox through geckodriver and installs the extension as a temporary add-on
 - serves the test pages from a local web server; only the check on one of Firefox's restricted domains needs internet
   access, and it is skipped without it
-- sends OS-level clicks and key presses through scripts/real-input/real_input.py (GNOME's RemoteDesktop D-Bus API)
-- reads the outcome (open tabs, page events) back through WebDriver, and the options page state through the AT-SPI
-  accessibility tree (WebDriver cannot read extension pages)
+- sends OS-level clicks and key presses through scripts/real-input/real_input.py (GNOME's RemoteDesktop D-Bus API), or
+  on macOS through scripts/real-input/real_input_mac.py (Quartz events)
+- reads the outcome (open tabs, page events, the state of the options page) back through WebDriver
 
-Requirements: Linux with GNOME (Wayland or X11), geckodriver on PATH (the Firefox snap ships one), python3-gi and
-gir1.2-atspi-2.0.
+Requirements: geckodriver on PATH (the Firefox snap ships one; on macOS: brew install geckodriver), and Linux with GNOME
+(Wayland or X11) and python3-gi, or macOS with the Xcode Command Line Tools and the Accessibility permission for the app
+which runs this (eg: Visual Studio Code or Terminal).
 It takes over the mouse and keyboard for about four minutes: do not touch them while it runs.
 
 Usage: npm run verify:firefox (generates dist/firefox first), or
@@ -36,19 +37,21 @@ import urllib.error
 import urllib.request
 import zipfile
 
-import gi
-
-gi.require_version('Atspi', '2.0')
-from gi.repository import Atspi  # noqa: E402
-
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..'))
+IS_MAC = sys.platform == 'darwin'
 
-# Real input through GNOME's RemoteDesktop D-Bus API, shared with verify-chrome.js
+# Real input through GNOME's RemoteDesktop D-Bus API, or on macOS through Quartz events, shared with verify-chrome.js
 sys.path.insert(0, os.path.join(REPO_ROOT, 'scripts', 'real-input'))
-from real_input import (  # noqa: E402
-    BTN_LEFT, BTN_RIGHT, KEYSYM_ALT_L, KEYSYM_CONTROL_L, KEYSYM_DOWN, KEYSYM_ESCAPE, KEYSYM_F5, KEYSYM_RETURN,
-    KEYSYM_SHIFT_L, KEYSYM_UP, Input
-)
+if IS_MAC:
+    from real_input_mac import (  # noqa: E402
+        BTN_LEFT, BTN_RIGHT, KEYSYM_ALT_L, KEYSYM_CONTROL_L, KEYSYM_DOWN, KEYSYM_ESCAPE, KEYSYM_RETURN, KEYSYM_SHIFT_L,
+        KEYSYM_UP, Input
+    )
+else:
+    from real_input import (  # noqa: E402
+        BTN_LEFT, BTN_RIGHT, KEYSYM_ALT_L, KEYSYM_CONTROL_L, KEYSYM_DOWN, KEYSYM_ESCAPE, KEYSYM_RETURN, KEYSYM_SHIFT_L,
+        KEYSYM_UP, Input
+    )
 
 ARGUMENT_PARSER = argparse.ArgumentParser(description='Check the extension in a real Firefox window with real input.')
 ARGUMENT_PARSER.add_argument('extension_dir', nargs='?', default=os.path.join(REPO_ROOT, 'dist', 'firefox'),
@@ -65,16 +68,16 @@ with open(os.path.join(EXTENSION_DIR, 'manifest.json')) as manifest_file:
 ADDON_UUID = '0d7c4a5e-3b1f-4c62-9a8e-5f2b7c1d9e40'
 OPTIONS_URL = f'moz-extension://{ADDON_UUID}/options.html'
 OPTIONS_TITLE = 'Double Right Click - close tab & more'
-# The dropdowns of the options page, by their names (there is no Cmd row outside macOS), and their options
-MAXIMUM_TIME_DROPDOWN = 'Maximum time between clicks'
-GESTURE_DROPDOWNS = {'plain': 'Double right click', 'shift': 'Shift + Double right click',
-                     'ctrl': 'Ctrl + Double right click', 'alt': 'Alt + Double right click'}
+# The dropdowns of the options page, by their ids (there is no Cmd row outside macOS), and their options
+GESTURE_DROPDOWNS = {'plain': 'double-right-click-action', 'shift': 'shift-double-right-click-action',
+                     'ctrl': 'ctrl-double-right-click-action', 'alt': 'alt-double-right-click-action',
+                     **({'meta': 'meta-double-right-click-action'} if IS_MAC else {})}
 SAME_AS_DOUBLE_RIGHT_CLICK = 'Same as Double right click'
 ACTION_LABELS = ['Do nothing', 'Close tab', 'Go back', 'Reload', 'Hard reload', 'New tab',
                  'Duplicate tab', 'Reopen last closed tab']
-DEFAULT_GESTURES = {'plain': 'Close tab', 'shift': SAME_AS_DOUBLE_RIGHT_CLICK, 'ctrl': SAME_AS_DOUBLE_RIGHT_CLICK,
-                    'alt': SAME_AS_DOUBLE_RIGHT_CLICK}
-# The Tab presses from the top of the options page to its controls: the four gesture dropdowns, the radio buttons, the
+DEFAULT_GESTURES = {gesture: 'Close tab' if gesture == 'plain' else SAME_AS_DOUBLE_RIGHT_CLICK
+                    for gesture in GESTURE_DROPDOWNS}
+# The Tab presses from the top of the options page to its controls: the gesture dropdowns, the radio buttons, the
 # dropdown of the maximum time, then "Done"
 TABS_TO_MAXIMUM_TIME_DROPDOWN = len(GESTURE_DROPDOWNS) + 2
 TABS_TO_DONE = len(GESTURE_DROPDOWNS) + 3
@@ -259,7 +262,6 @@ class Browser:
                       'extensions.webextOptionalPermissionPrompts': False}}}}}
         response = webdriver('POST', '/session', caps)
         self.session = response['sessionId']
-        self.pid = response['capabilities']['moz:processID']
 
     def cmd(self, method, path, body=None):
         return webdriver(method, f'/session/{self.session}{path}', body)
@@ -298,60 +300,39 @@ class Browser:
             pass
 
 
-# ---- Reading the options page through the AT-SPI accessibility tree ----
+# ---- Reading the options page through WebDriver ----
 
-def accessible_descendants(node):
-    for index in range(node.get_child_count()):
-        child = node.get_child_at_index(index)
-        if child is not None:
-            yield child
-            yield from accessible_descendants(child)
+# Returns the state of the options page shown in the current tab, or null for another page. Marks each document with an
+# id, which tells a reloaded page from the one before. Arguments: the title of the page, the ids of the gesture dropdowns
+READ_OPTIONS_PAGE = """
+if (document.title !== arguments[0] || document.readyState !== 'complete') {
+    return null;
+}
+window.__documentId = window.__documentId || crypto.randomUUID();
+const shown = (element) => !!element && element.checkVisibility();
+const label = (select) => select && select.selectedOptions[0] ? select.selectedOptions[0].label : null;
+const checked = document.querySelector('input[name="maximum-time-between-clicks-type"]:checked');
+return [window.__documentId, {
+    type: checked ? checked.value : null,
+    value: label(document.querySelector('.maximum-time-between-clicks-value')),
+    gestures: Object.fromEntries(Object.entries(arguments[1]).map(([gesture, id]) => [gesture,
+        label(document.getElementById(id))])),
+    access_missing: shown(document.querySelector('.sessions-permission-missing')),
+    reset_shown: shown(document.querySelector('.reset-gestures'))
+}];
+"""
 
 
-def has_state(node, state):
-    return node.get_state_set().contains(state)
-
-
-def read_options_page(pid):
-    """Return (document object path, shown state) for the options page, or (None, None) if it is not found.
+def read_options_page(browser):
+    """Return (document id, shown state) for the options page in the current tab, or (None, None) if it is not there.
 
     The shown state looks like options_state('custom', '1000', shift='Reopen last closed tab').
     """
-    desktop = Atspi.get_desktop(0)
-    for index in range(desktop.get_child_count()):
-        app = desktop.get_child_at_index(index)
-        if app is None or app.get_process_id() != pid:
-            continue
-        for node in accessible_descendants(app):
-            if node.get_role() == Atspi.Role.DOCUMENT_WEB and node.get_name() == OPTIONS_TITLE:
-                checked = [radio.get_name().split(':')[0].split()[0].lower()
-                           for radio in accessible_descendants(node)
-                           if radio.get_role() == Atspi.Role.RADIO_BUTTON and has_state(radio, Atspi.StateType.CHECKED)]
-                dropdowns = read_dropdowns(node)
-                # The notice is left out of the accessibility tree while it is hidden
-                access_missing = any('needs access to the recently closed tabs' in accessible_text(text)
-                                     for text in accessible_descendants(node))
-                # Left out of the accessibility tree while it is hidden, like the notice
-                reset_shown = any(button.get_role() == Atspi.Role.PUSH_BUTTON and button.get_name() == 'Reset'
-                                  for button in accessible_descendants(node))
-                return node.path, {'type': checked[0] if checked else None,
-                                   'value': dropdowns.get(MAXIMUM_TIME_DROPDOWN),
-                                   'gestures': {gesture: dropdowns.get(name)
-                                                for gesture, name in GESTURE_DROPDOWNS.items()},
-                                   'access_missing': access_missing,
-                                   'reset_shown': reset_shown}
-    return None, None
-
-
-def read_dropdowns(document):
-    """Return the label of the selected option of each dropdown of `document`, by the name of the dropdown."""
-    dropdowns = {}
-    for node in accessible_descendants(document):
-        if node.get_role() == Atspi.Role.COMBO_BOX:
-            selected = [item.get_name() for item in accessible_descendants(node)
-                        if item.get_role() == Atspi.Role.MENU_ITEM and has_state(item, Atspi.StateType.SELECTED)]
-            dropdowns[node.get_name()] = selected[0] if selected else None
-    return dropdowns
+    try:
+        found = browser.run(READ_OPTIONS_PAGE, [OPTIONS_TITLE, GESTURE_DROPDOWNS])
+    except RuntimeError:
+        found = None  # the document is being replaced
+    return tuple(found) if found else (None, None)
 
 
 def options_state(time_type, time_value, access_missing=False, **gestures):
@@ -362,41 +343,26 @@ def options_state(time_type, time_value, access_missing=False, **gestures):
             'reset_shown': shown_gestures != DEFAULT_GESTURES}
 
 
-def find_options_page(pid):
-    """Return the accessible document of the options page, or None if it is not found."""
-    desktop = Atspi.get_desktop(0)
-    for index in range(desktop.get_child_count()):
-        app = desktop.get_child_at_index(index)
-        if app is None or app.get_process_id() != pid:
-            continue
-        for node in accessible_descendants(app):
-            if node.get_role() == Atspi.Role.DOCUMENT_WEB and node.get_name() == OPTIONS_TITLE:
-                return node
-    return None
-
-
-def accessible_text(node):
-    text = node.get_text_iface()
-    content = Atspi.Text.get_text(text, 0, Atspi.Text.get_character_count(text)) if text else ''
-    return f'{node.get_name() or ""} {content}'
-
-
-def wait_for_text_in_document(document, text, timeout_seconds):
-    """Poll until `document` shows `text`; return whether it did."""
+def wait_for_text_in_page(browser, text, timeout_seconds):
+    """Poll until the page in the current tab shows `text`; return whether it did."""
     deadline = time.time() + timeout_seconds
     while time.time() < deadline:
-        if any(text in accessible_text(node) for node in accessible_descendants(document)):
-            return True
+        try:
+            # The whole document: the note of utils.alertNote is outside the <body>
+            if browser.run('return document.documentElement.innerText.includes(arguments[0]);', [text]):
+                return True
+        except RuntimeError:
+            return False  # the tab got closed
         time.sleep(0.2)
     return False
 
 
-def wait_for_options_page(pid, expected, previous_document=None, timeout_seconds=10):
+def wait_for_options_page(browser, expected, previous_document=None, timeout_seconds=10):
     """Poll until the options page shows `expected`; with `previous_document`, only a newer document counts."""
     document = state = None
     deadline = time.time() + timeout_seconds
     while time.time() < deadline:
-        document, state = read_options_page(pid)
+        document, state = read_options_page(browser)
         if document and document != previous_document and state == expected:
             break
         time.sleep(0.5)
@@ -709,8 +675,12 @@ def check_real_site(browser, mouse, keep, site):
         return
     served_page = browser.run('return document.URL;')
     selector = site.get('target') or site.get('frame')
-    # The window is full screen, so a position inside the page is the same position on the screen
+    # The window is full screen, so a position inside the page is the same position on the screen. On macOS, the toolbars
+    # stay above the page there.
     position = browser.run(FIND_MIDDLE_OF_ELEMENT, [selector]) if selector else None
+    if position and IS_MAC:
+        page_x, page_y = browser.run('return [window.mozInnerScreenX, window.mozInnerScreenY];')
+        position = [round(position[0] + page_x), round(position[1] + page_y)]
     detail = f'{served_page}, "{selector}" is not showing' if selector and not position else served_page
 
     mouse.move_to(*(position or POINTER))
@@ -748,44 +718,36 @@ def check_real_sites(browser, mouse, keep):
             browser.switch_to(keep)
 
 
-def open_options_page(browser, mouse, first_url=None):
-    # WebDriver refuses to navigate to moz-extension:// URLs, so type the URL into the address bar instead
+def open_options_page(browser, first_url=None):
+    # WebDriver opens moz-extension:// URLs only with MOZ_REMOTE_ALLOW_SYSTEM_ACCESS (see main). The page gets the focus,
+    # so the Tab presses start at its top
     handle = browser.new_tab(first_url)
-    time.sleep(1)
-    mouse.key(KEYSYM_CONTROL_L, True)
-    mouse.type_text('l')
-    mouse.key(KEYSYM_CONTROL_L, False)
-    time.sleep(0.5)
-    mouse.type_text(OPTIONS_URL)
-    mouse.key(KEYSYM_RETURN)
-    time.sleep(2)
+    browser.cmd('POST', '/url', {'url': OPTIONS_URL})
+    time.sleep(1)  # lets the page show the saved settings
     return handle
 
 
 def check_options_page(browser, mouse, keep):
-    # WebDriver cannot read or script extension pages ("privileged scope"), so drive the page with the keyboard, read
-    # it through the accessibility tree, and check the effect: the content script must pick up the saved custom value,
-    # also in a tab which was open before the change
+    # Drive the page with the keyboard, read it through WebDriver, and check the effect: the content script must pick up
+    # the saved custom value, also in a tab which was open before the change
     open_before = open_test_page(browser)
-    open_options_page(browser, mouse)
+    open_options_page(browser)
     default_state = options_state('default', '500')
-    _, state = wait_for_options_page(browser.pid, default_state)
+    _, state = wait_for_options_page(browser, default_state)
     check('options page starts on "Default" (500 ms)', state == default_state, json.dumps(state))
 
     mouse.type_text('\t' * TABS_TO_MAXIMUM_TIME_DROPDOWN)
     mouse.type_text('1000')  # type-ahead selects the "1000" option and fires "change"
     custom_state = options_state('custom', '1000')
-    document_before_reload, state = wait_for_options_page(browser.pid, custom_state)
+    document_before_reload, state = wait_for_options_page(browser, custom_state)
     check('choosing 1000 in the dropdown selects "Custom"', state == custom_state, json.dumps(state))
 
-    mouse.key(KEYSYM_F5)
-    document, state = wait_for_options_page(browser.pid, custom_state, previous_document=document_before_reload)
+    browser.cmd('POST', '/refresh', {})
+    document, state = wait_for_options_page(browser, custom_state, previous_document=document_before_reload)
     check('options page still shows custom 1000 ms after a reload',
           document != document_before_reload and state == custom_state, json.dumps(state))
 
-    mouse.key(KEYSYM_CONTROL_L, True)
-    mouse.type_text('w')  # close the options tab
-    mouse.key(KEYSYM_CONTROL_L, False)
+    browser.cmd('DELETE', '/window')  # close the options tab
     time.sleep(1)
     browser.switch_to(open_before)
     time.sleep(0.5)
@@ -808,23 +770,20 @@ def check_done_button(browser, mouse, keep):
     # Firefox lets a page close a tab which shows nothing before it, so the tab shows a page first. Then the options page
     # stays open on "Done", as it does inside about:addons, and shows the note. Follows check_options_page, which
     # leaves the custom 1000 ms
-    options_tab = open_options_page(browser, mouse, TEST_URL)
+    options_tab = open_options_page(browser, TEST_URL)
     unchanged_state = options_state('custom', '1000')
-    wait_for_options_page(browser.pid, unchanged_state)
-    document = find_options_page(browser.pid)
+    wait_for_options_page(browser, unchanged_state)
     mouse.type_text('\t' * TABS_TO_DONE)
     mouse.type_text(' ')
     # The note shows after 100 ms, for 2.5 seconds
-    shown = bool(document) and wait_for_text_in_document(document, 'Your changes are saved', 2.5)
+    shown = wait_for_text_in_page(browser, 'Your changes are saved', 2.5)
     # "Done" itself saves nothing, so the state must be unchanged
-    _, state = read_options_page(browser.pid)
+    _, state = read_options_page(browser)
     check('"Done" on the options page which stays open shows the note', shown and state == unchanged_state,
           f'note shown: {shown}, state: {json.dumps(state)}')
-    # Had "Done" closed the options tab, Ctrl+W would close the last tab, and with it the browser
+    # Had "Done" closed the options tab, closing the current tab would close the last one, and with it the browser
     if options_tab in browser.handles():
-        mouse.key(KEYSYM_CONTROL_L, True)
-        mouse.type_text('w')  # close the options tab
-        mouse.key(KEYSYM_CONTROL_L, False)
+        browser.cmd('DELETE', '/window')  # close the options tab
         time.sleep(1)
     browser.switch_to(keep)
 
@@ -836,12 +795,12 @@ def choose_gesture_action(browser, mouse, keep, gesture, label, expected):
     on that change, which Firefox only allows on the user's action. `expected` is the state the page should show.
     Follows check_options_page, which leaves the custom 1000 ms.
     """
-    open_options_page(browser, mouse)
+    open_options_page(browser)
     deadline = time.time() + 10
-    _, state = read_options_page(browser.pid)
+    _, state = read_options_page(browser)
     while not state and time.time() < deadline:
         time.sleep(0.5)
-        _, state = read_options_page(browser.pid)
+        _, state = read_options_page(browser)
     if not state:
         raise RuntimeError('The options page could not be read')
     current = state['gestures'][gesture]
@@ -858,10 +817,8 @@ def choose_gesture_action(browser, mouse, keep, gesture, label, expected):
         mouse.key(KEYSYM_DOWN if steps > 0 else KEYSYM_UP)
         time.sleep(0.1)
     mouse.key(KEYSYM_RETURN)
-    _, state = wait_for_options_page(browser.pid, expected)
-    mouse.key(KEYSYM_CONTROL_L, True)
-    mouse.type_text('w')  # close the options tab
-    mouse.key(KEYSYM_CONTROL_L, False)
+    _, state = wait_for_options_page(browser, expected)
+    browser.cmd('DELETE', '/window')  # close the options tab
     time.sleep(1)
     browser.switch_to(keep)
     return state
@@ -972,15 +929,13 @@ def check_key_actions(browser, mouse, keep):
           still_open and urls == [TEST_URL], json.dumps(urls))
     close_tab_if_open(browser, mouse, target, keep)
 
-    open_options_page(browser, mouse)
-    wait_for_options_page(browser.pid, expected)
+    open_options_page(browser)
+    wait_for_options_page(browser, expected)
     mouse.type_text('\t ')  # "Reset", the first control while it shows
     expected = options_state('custom', '1000')
-    _, state = wait_for_options_page(browser.pid, expected)
+    _, state = wait_for_options_page(browser, expected)
     check('"Reset" puts the gestures back to their defaults', state == expected, json.dumps(state))
-    mouse.key(KEYSYM_CONTROL_L, True)
-    mouse.type_text('w')  # close the options tab
-    mouse.key(KEYSYM_CONTROL_L, False)
+    browser.cmd('DELETE', '/window')  # close the options tab
     time.sleep(1)
     browser.switch_to(keep)
 
@@ -1010,9 +965,9 @@ def check_context_menu_entry_action(browser, mouse, keep):
 
 
 def main():
-    # Firefox only exposes its accessibility tree when asked to; NO_AT_BRIDGE (set in some desktop sessions) turns it off
-    driver_env = {name: value for name, value in os.environ.items() if name != 'NO_AT_BRIDGE'}
-    driver_env['GNOME_ACCESSIBILITY'] = '1'
+    # Lets WebDriver open and script the options page (a moz-extension:// URL). geckodriver passes it on to Firefox, but
+    # refuses it as a capability
+    driver_env = {**os.environ, 'MOZ_REMOTE_ALLOW_SYSTEM_ACCESS': '1'}
     driver = subprocess.Popen(['geckodriver', '--port', str(GECKODRIVER_PORT)], env=driver_env,
                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     browser = mouse = None

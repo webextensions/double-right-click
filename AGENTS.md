@@ -126,8 +126,8 @@ is.
 - `npm start` rebuilds `dist/chrome` and `dist/firefox` on every change and never exits on its own.
 - `npm run start:chrome` / `npm run start:firefox` open a browser and block until it is closed.
 - `npm run verify:firefox` and `npm run verify:chrome` (about four minutes each) take over the
-  real mouse and keyboard (Linux with GNOME; `verify:chrome` also on macOS, where the app which runs it needs the
-  Accessibility permission): warn the user right before each run.
+  real mouse and keyboard (Linux with GNOME, or macOS, where the app which runs them needs the Accessibility
+  permission): warn the user right before each run.
 - `npm run verify:firefox:sites` (about 5 minutes) and `npm run verify:chrome:sites` (about 10 minutes) take them over
   as well, and need internet access.
 - `npm run test:sites` opens Chromium windows, four at a time, for about 4 minutes and needs internet access.
@@ -144,8 +144,9 @@ is.
 - Playwright's synthetic clicks never open the native context menu, which is what breaks the gesture on Linux and
   macOS. Only the two `verify:*` scripts, which send real input through
   [scripts/real-input/real_input.py](scripts/real-input/real_input.py) (on macOS
-  [scripts/real-input/real_input_mac.swift](scripts/real-input/real_input_mac.swift)), prove that a double right click
-  closes the tab.
+  [scripts/real-input/real_input_mac.swift](scripts/real-input/real_input_mac.swift), which `verify:firefox` runs
+  through [scripts/real-input/real_input_mac.py](scripts/real-input/real_input_mac.py)), prove that a double right
+  click closes the tab.
 - Playwright's `click()` releases the button at once, which hides bugs that need a realistic press. Use
   `holdRightClick` in [tests/e2e/fixtures.js](tests/e2e/fixtures.js), and only on the page which cancels the context
   menu: on any other page Playwright fires `contextmenu` without opening a native menu, so a held click counts twice.
@@ -154,12 +155,14 @@ is.
 - Playwright cannot load extensions into Firefox, so `test:e2e` covers Chromium only, loading `dist/chrome` (the
   manifest test also loads `extension/`). Firefox is covered by
   [scripts/verify-firefox/verify-firefox.py](scripts/verify-firefox/verify-firefox.py), which runs against
-  `dist/firefox` and sends real clicks and key presses. It finds the options page by its `<title>`, reaches its
-  controls by counting Tab presses, and reads the radio buttons and the dropdowns (by their names) through the
-  accessibility tree, as well as the note which "Done" shows (Firefox keeps the page open), so update the script when
-  changing those. It sets `extensions.webextOptionalPermissionPrompts` to false, so choosing to reopen from an opened
-  dropdown grants `sessions` without a prompt (still only on the user's action). It chooses a context menu entry by
-  typing the first letter of its title ("Close tab", "New tab"), so update it when changing those titles.
+  `dist/firefox` and sends real clicks and key presses. It opens the options page through WebDriver (geckodriver runs
+  with `MOZ_REMOTE_ALLOW_SYSTEM_ACCESS=1`, which lets it open `moz-extension://` pages), reaches its controls by
+  counting Tab presses (the Cmd row adds one on macOS), and reads its `<title>`, the radio buttons, the dropdowns (by
+  their ids), what shows of the access notice and "Reset", and the note which "Done" shows (Firefox keeps the page
+  open), so update the script when changing those. It sets `extensions.webextOptionalPermissionPrompts` to false, so
+  choosing to reopen from an opened dropdown grants `sessions` without a prompt (still only on the user's action). It
+  chooses a context menu entry by typing the first letter of its title ("Close tab", "New tab"), so update it when
+  changing those titles.
 - In the Chromium which Playwright launches (also the one of `verify:chrome`), the options dialog of
   `chrome://extensions` cuts off the right part of the options page, as it did before the page was restyled. Chrome
   started with `npm run start:chrome` shows the page whole, so judge the dialog there.

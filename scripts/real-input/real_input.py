@@ -28,7 +28,7 @@ from gi.repository import Gio, GLib  # noqa: E402
 
 # Linux evdev codes and X11 keysyms
 BTN_LEFT, BTN_RIGHT = 272, 273
-KEYSYM_TAB, KEYSYM_RETURN, KEYSYM_ESCAPE, KEYSYM_F5 = 0xff09, 0xff0d, 0xff1b, 0xffc2
+KEYSYM_TAB, KEYSYM_RETURN, KEYSYM_ESCAPE = 0xff09, 0xff0d, 0xff1b
 KEYSYM_UP, KEYSYM_DOWN = 0xff52, 0xff54
 KEYSYM_SHIFT_L, KEYSYM_CONTROL_L, KEYSYM_ALT_L = 0xffe1, 0xffe3, 0xffe9
 
